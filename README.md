@@ -17,14 +17,16 @@ To capture `file://` pages, open the extension’s details on `chrome://extensio
 
 ## Use it
 
-- Toolbar icon → **Capture full page** or **Visible area**
-- Keyboard: **⌥⇧S** (Mac) / **Alt+Shift+S** (full page), **⌥⇧V** / **Alt+Shift+V** (visible)
+- Toolbar icon → pick **Window**, **iPhone**, or **iPad**, then **Capture full page** or **Visible area**
+- Keyboard: **⌥⇧S** (Mac) / **Alt+Shift+S** (full page), **⌥⇧V** / **Alt+Shift+V** (visible). Shortcuts always use the current window.
 - Right-click the page → **Capture full page**
 
 When it finishes, a preview tab opens. From there you can **Download PNG** or **Copy**.
 
+iPhone (393×852) and iPad (768×1024) temporarily emulate that screen — same idea as DevTools device mode, without switching the window yourself. Chrome shows a debugging banner while that runs; the page is restored afterward. Close DevTools on the tab first if capture says a debugger is already attached.
+
 ## What it won’t capture
 
-Protected Chrome surfaces are blocked by the browser: `chrome://` pages, the Web Store, DevTools, and most extension pages. Very long pages are capped at 80 viewport shots; if the result would exceed Chrome’s canvas limit it is scaled down to fit.
+Protected Chrome surfaces are blocked by the browser: `chrome://` pages, the Web Store, DevTools, and most extension pages. Very long pages are capped at 80 viewport shots; if the result would exceed Chrome’s canvas limit it is scaled down to fit. Device capture uses Chrome’s debugger API only for that screenshot, then detaches.
 
 Nothing in this extension talks to a server. Screenshots live in IndexedDB until you download them.

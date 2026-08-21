@@ -17,6 +17,18 @@
 
     <div id="warning" class="warning" hidden></div>
 
+    <div class="device">
+      <div class="device-top">
+        <span class="field-label" id="device-label">Viewport</span>
+        <div class="segment" role="radiogroup" aria-labelledby="device-label">
+          <button type="button" class="seg on" data-device="" aria-pressed="true">Window</button>
+          <button type="button" class="seg" data-device="iphone" aria-pressed="false">iPhone</button>
+          <button type="button" class="seg" data-device="ipad" aria-pressed="false">iPad</button>
+        </div>
+      </div>
+      <p id="device-hint" class="hint" hidden>Emulates that screen size. Chrome will show a debugging banner until the capture finishes.</p>
+    </div>
+
     <div class="actions">
       <button id="full" class="btn primary" type="button">
         <span class="btn-title">Capture full page</span>

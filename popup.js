@@ -10,6 +10,9 @@ const progressCount = document.getElementById("progress-count");
 const barFill = document.getElementById("bar-fill");
 const cancelBtn = document.getElementById("cancel");
 const shortcuts = document.getElementById("shortcuts");
+const deviceHint = document.getElementById("device-hint");
+const deviceBtns = [...document.querySelectorAll(".seg")];
+let deviceId = "";
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 shortcuts.textContent = isMac
@@ -32,8 +35,10 @@ function setWarning(text) {
 
 function setBusy(next) {
   busy = next;
-  fullBtn.disabled = next || fullBtn.dataset.blocked === "1";
-  visibleBtn.disabled = next || fullBtn.dataset.blocked === "1";
+  const blocked = next || fullBtn.dataset.blocked === "1";
+  fullBtn.disabled = blocked;
+  visibleBtn.disabled = blocked;
+  for (const btn of deviceBtns) btn.disabled = blocked;
   progress.hidden = !next;
 }
 
@@ -86,7 +91,19 @@ function capture(mode) {
   progressLabel.textContent = "Starting…";
   progressCount.textContent = "";
   barFill.style.width = "8%";
-  connect().postMessage({ type: "CAPTURE", mode, tabId });
+  connect().postMessage({ type: "CAPTURE", mode, tabId, device: deviceId || null });
+}
+
+for (const btn of deviceBtns) {
+  btn.addEventListener("click", () => {
+    deviceId = btn.dataset.device || "";
+    for (const other of deviceBtns) {
+      const on = other === btn;
+      other.classList.toggle("on", on);
+      other.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    deviceHint.hidden = !deviceId;
+  });
 }
 
 fullBtn.addEventListener("click", () => capture("full"));
@@ -103,6 +120,7 @@ if (tabId == null || RESTRICTED.test(url) || STORE_HOSTS.test(url)) {
   fullBtn.dataset.blocked = "1";
   fullBtn.disabled = true;
   visibleBtn.disabled = true;
+  for (const btn of deviceBtns) btn.disabled = true;
   setWarning("This tab can’t be captured. Open a regular webpage and try again.");
 } else if (url.startsWith("file:")) {
   setWarning("For local files, enable “Allow access to file URLs” on chrome://extensions.");
