@@ -26,8 +26,16 @@
           <button type="button" class="seg" data-device="ipad" aria-pressed="false">iPad</button>
         </div>
       </div>
-      <p id="device-hint" class="hint" hidden>Emulates that screen size. Chrome will show a debugging banner until the capture finishes.</p>
+      <p id="device-hint" class="hint" hidden></p>
     </div>
+
+    <label class="check-row" for="js-heavy">
+      <input id="js-heavy" type="checkbox" />
+      <span>
+        <span class="check-title">JS-heavy page</span>
+        <span class="check-sub">Wait for scroll-loaded sections and canvases. Slower.</span>
+      </span>
+    </label>
 
     <div class="actions">
       <button id="full" class="btn primary" type="button">

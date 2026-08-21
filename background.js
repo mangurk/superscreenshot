@@ -43,9 +43,10 @@ chrome.runtime.onConnect.addListener((port) => {
         tabId: msg.tabId,
         port,
         deviceId: msg.device,
+        jsHeavy: Boolean(msg.jsHeavy),
       });
     } else if (msg?.type === "CANCEL") {
-      if (session) session.aborted = true;
+      cancelSession();
     }
   });
   port.onDisconnect.addListener(() => {
@@ -63,13 +64,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return;
   }
   if (msg?.type === "CANCEL") {
-    if (session) session.aborted = true;
+    cancelSession();
     sendResponse({ ok: true });
   }
 });
 
+function cancelledError() {
+  const err = new Error("Capture cancelled.");
+  err.cancelled = true;
+  return err;
+}
+
+function cancelSession() {
+  if (!session) return;
+  session.aborted = true;
+  try {
+    session.abort?.abort();
+  } catch {
+    /* ignore */
+  }
+}
+
 function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve, reject) => {
+    if (session?.aborted) {
+      reject(cancelledError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      session?.abort?.signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(cancelledError());
+    };
+    session?.abort?.signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function isRestricted(url) {
@@ -123,6 +154,13 @@ async function withKeepAlive(fn) {
 }
 
 function post(port, payload) {
+  if (session && payload?.type === "progress") {
+    session.progress = {
+      current: payload.current || 0,
+      total: payload.total || 1,
+      phase: payload.phase || "capturing",
+    };
+  }
   if (!port) return;
   try {
     port.postMessage(payload);
@@ -144,10 +182,17 @@ async function setBadge(text) {
 }
 
 async function sendToTab(tabId, payload) {
+  assertNotAborted();
   let response;
   try {
-    response = await chrome.tabs.sendMessage(tabId, { ns: "ss", ...payload });
+    response = await Promise.race([
+      chrome.tabs.sendMessage(tabId, { ns: "ss", ...payload }),
+      delay(10000).then(() => {
+        throw new Error("The page stopped responding. Reload it and try again.");
+      }),
+    ]);
   } catch (err) {
+    if (err?.cancelled) throw err;
     const message = String(err?.message || err);
     if (/Receiving end does not exist/i.test(message)) {
       throw new Error("Could not talk to the page. Reload it and try again.");
@@ -188,7 +233,12 @@ async function sendDebugger(debuggee, method, params) {
 async function attachDevice(tabId, device) {
   const debuggee = { tabId };
   try {
-    await chrome.debugger.attach(debuggee, "1.3");
+    await Promise.race([
+      chrome.debugger.attach(debuggee, "1.3"),
+      delay(4000).then(() => {
+        throw new Error("Close Chrome DevTools on this tab and try again.");
+      }),
+    ]);
   } catch (err) {
     const message = String(err?.message || err);
     if (/Another debugger|already attached|DevTools/i.test(message)) {
@@ -254,48 +304,84 @@ async function captureEmulated(debuggee, { beyond = false, clip = null, fromSurf
   return `data:image/png;base64,${result.data}`;
 }
 
-function widthMatches(dataUrl, device) {
-  const size = pngSize(dataUrl);
+async function captureDeviceFrame(debuggee, device, { scrollY = 0 } = {}) {
+  const viewport = { x: 0, y: 0, width: device.width, height: device.height, scale: 1 };
+  const documentSlice = { ...viewport, y: Math.max(0, scrollY) };
+  const attempts = [
+    { fromSurface: false },
+    { fromSurface: true },
+    { fromSurface: false, clip: viewport },
+    { fromSurface: true, clip: viewport },
+    { fromSurface: false, clip: documentSlice },
+  ];
   const expected = Math.round(device.width * device.dpr);
-  return Math.abs(size.width - expected) <= 2;
-}
-
-async function captureDeviceFrame(debuggee, device, { beyond = false, scrollY = 0 } = {}) {
-  const clip = {
-    x: 0,
-    y: beyond ? 0 : Math.max(0, scrollY),
-    width: device.width,
-    height: device.height,
-    scale: 1,
-  };
-  const attempts = beyond
-    ? [
-        { beyond: true, fromSurface: false },
-        { beyond: true, fromSurface: true },
-      ]
-    : [
-        { fromSurface: false },
-        { fromSurface: true, clip },
-        { fromSurface: false, clip },
-      ];
+  let best = null;
+  let bestScore = Infinity;
   let lastError = null;
   for (const attempt of attempts) {
     try {
       const dataUrl = await captureEmulated(debuggee, attempt);
-      if (beyond) {
-        const size = pngSize(dataUrl);
-        const viewportPx = Math.round(device.height * device.dpr);
-        if (widthMatches(dataUrl, device) && size.height > viewportPx + 8) return dataUrl;
-        lastError = new Error("Full-page device capture stayed at viewport size.");
-        continue;
+      const size = pngSize(dataUrl);
+      if (!size.width) continue;
+      const score = Math.abs(size.width - expected);
+      if (score < bestScore) {
+        best = dataUrl;
+        bestScore = score;
       }
-      if (widthMatches(dataUrl, device)) return dataUrl;
-      lastError = new Error("Emulated screenshot did not match the device width.");
+      if (score <= 2) return dataUrl;
     } catch (err) {
       lastError = err;
     }
   }
+  if (best) return best;
   throw lastError || new Error("Couldn't photograph the emulated viewport.");
+}
+
+function snapPositions(positions, scenes, maxScroll) {
+  if (!scenes?.length) return positions;
+  const clamp = (y) => Math.max(0, Math.min(maxScroll, Math.round(y)));
+  const keep = new Set(
+    positions.filter((y) => !scenes.some((scene) => y > scene.start + 4 && y < scene.end - 4))
+  );
+  for (const scene of scenes) {
+    keep.add(clamp(scene.start));
+    keep.add(clamp(scene.end));
+  }
+  return [...keep].sort((a, b) => a - b);
+}
+
+async function scrollPage(tabId, y, debuggee) {
+  if (debuggee) {
+    try {
+      await sendDebugger(debuggee, "Runtime.evaluate", {
+        expression: `(() => {
+          const y = ${Number(y)};
+          const html = document.documentElement;
+          const body = document.body;
+          html.scrollTop = y;
+          html.scrollLeft = 0;
+          if (body) { body.scrollTop = y; body.scrollLeft = 0; }
+          window.scrollTo(0, y);
+          return true;
+        })()`,
+      });
+    } catch {
+      /* content-script scroll is the fallback */
+    }
+  }
+  return sendToTab(tabId, { op: "scroll", x: 0, y });
+}
+
+async function layoutScrollY(debuggee) {
+  if (!debuggee) return null;
+  try {
+    const metrics = await sendDebugger(debuggee, "Page.getLayoutMetrics");
+    const visual = metrics.cssVisualViewport || metrics.visualViewport;
+    if (visual && Number.isFinite(visual.pageY)) return Math.round(visual.pageY);
+  } catch {
+    /* ignore */
+  }
+  return null;
 }
 
 async function waitForDeviceWidth(tabId, width, timeout = 2500) {
@@ -326,14 +412,10 @@ async function captureWindow(windowId, lastAt, debuggee = null, device = null, s
 }
 
 function assertNotAborted() {
-  if (session?.aborted) {
-    const err = new Error("Capture cancelled.");
-    err.cancelled = true;
-    throw err;
-  }
+  if (session?.aborted) throw cancelledError();
 }
 
-async function startCapture({ mode, tabId, port, deviceId = null }) {
+async function startCapture({ mode, tabId, port, deviceId = null, jsHeavy = false }) {
   if (session) {
     post(port || session.port, {
       type: "error",
@@ -344,14 +426,16 @@ async function startCapture({ mode, tabId, port, deviceId = null }) {
 
   session = {
     aborted: false,
+    abort: new AbortController(),
     mode,
     port: port || null,
-    progress: { current: 0, total: 1, phase: "starting" },
+    progress: { current: 0, total: 1, phase: "preparing" },
   };
+  post(session.port, { type: "progress", phase: "preparing", current: 0, total: 1 });
 
   await withKeepAlive(async () => {
     try {
-      await runCapture(mode, tabId, deviceId);
+      await runCapture(mode, tabId, deviceId, Boolean(port), jsHeavy);
     } catch (err) {
       await restoreQuiet(tabId);
       await setBadge("");
@@ -378,16 +462,17 @@ async function restoreQuiet(tabId) {
   }
 }
 
-async function runCapture(mode, tabId, deviceId) {
+async function runCapture(mode, tabId, deviceId, fromPopup, jsHeavy) {
   const tab = await chrome.tabs.get(tabId);
   if (isRestricted(tab.url || "")) {
     throw new Error(restrictedMessage(tab.url));
   }
 
-  await chrome.tabs.update(tabId, { active: true });
-  await chrome.windows.update(tab.windowId, { focused: true });
+  if (!tab.active) await chrome.tabs.update(tabId, { active: true });
+  // Focusing the window closes the toolbar popup, so skip that when
+  // capture was started from the popup itself.
+  if (!fromPopup) await chrome.windows.update(tab.windowId, { focused: true });
 
-  post(session.port, { type: "progress", phase: "preparing", current: 0, total: 1 });
   await setBadge("…");
 
   const device = resolveDevice(deviceId);
@@ -395,25 +480,72 @@ async function runCapture(mode, tabId, deviceId) {
   try {
     if (device) debuggee = await attachDevice(tab.id, device);
     if (mode === "visible") {
-      await captureVisible(tab, debuggee, device);
+      await captureVisible(tab, debuggee, device, jsHeavy);
       return;
     }
-    await captureFull(tab, debuggee, device);
+    await captureFull(tab, debuggee, device, jsHeavy);
   } finally {
     await detachDevice(debuggee);
   }
 }
 
-async function captureVisible(tab, debuggee, device) {
+function buildPositions(documentHeight, windowHeight, stepRatio = 1) {
+  const positions = [];
+  const step = Math.max(1, Math.round(windowHeight * stepRatio));
+  let y = 0;
+  while (positions.length < MAX_CAPTURES) {
+    const maxScroll = Math.max(0, documentHeight - windowHeight);
+    const target = Math.min(y, maxScroll);
+    if (positions.length && target === positions[positions.length - 1]) break;
+    positions.push(target);
+    if (target >= maxScroll) break;
+    y += step;
+  }
+  return positions;
+}
+
+async function warmupPage(tabId, windowHeight, documentHeight, debuggee) {
+  const positions = buildPositions(documentHeight, windowHeight, 0.55);
+  post(session.port, {
+    type: "progress",
+    phase: "warming",
+    current: 0,
+    total: Math.max(1, positions.length),
+  });
+  for (let i = 0; i < positions.length; i++) {
+    assertNotAborted();
+    await scrollPage(tabId, positions[i], debuggee);
+    await sendToTab(tabId, { op: "wait", jsHeavy: true });
+    post(session.port, {
+      type: "progress",
+      phase: "warming",
+      current: i + 1,
+      total: positions.length,
+    });
+  }
+  await sendToTab(tabId, { op: "scroll", x: 0, y: 0 });
+  await sendToTab(tabId, { op: "wait", jsHeavy: true });
+}
+
+async function captureVisible(tab, debuggee, device, jsHeavy) {
   assertNotAborted();
   if (debuggee && device) {
     try {
       await inject(tab.id);
       await waitForDeviceWidth(tab.id, device.width);
-      await delay(350);
+      await delay(jsHeavy ? 400 : 200);
     } catch {
-      await delay(400);
+      await delay(200);
     }
+  }
+  try {
+    await inject(tab.id);
+    if (jsHeavy) {
+      await sendToTab(tab.id, { op: "wake" });
+      await sendToTab(tab.id, { op: "wait", jsHeavy: true });
+    }
+  } catch {
+    /* visible capture can still proceed */
   }
   const shot = debuggee && device
     ? await captureWindow(tab.windowId, 0, debuggee, device)
@@ -433,7 +565,7 @@ async function captureVisible(tab, debuggee, device) {
   });
 }
 
-async function captureFull(tab, debuggee, device) {
+async function captureFull(tab, debuggee, device, jsHeavy) {
   try {
     await inject(tab.id);
   } catch {
@@ -441,104 +573,75 @@ async function captureFull(tab, debuggee, device) {
   }
   if (device) {
     await waitForDeviceWidth(tab.id, device.width);
-    await delay(200);
+    await delay(jsHeavy ? 450 : 180);
   }
   await sendToTab(tab.id, { op: "prepare" });
-  await sendToTab(tab.id, { op: "wait" });
+  if (jsHeavy) await sendToTab(tab.id, { op: "wake" });
+  await sendToTab(tab.id, { op: "wait", jsHeavy });
   const prepared = await sendToTab(tab.id, { op: "metrics" });
   let lastCaptureAt = 0;
 
   try {
     const windowHeight = Math.max(1, Math.round(prepared.windowHeight));
     let documentHeight = Math.max(windowHeight, Math.round(prepared.documentHeight));
-    const positions = [];
-    let y = 0;
-    while (positions.length < MAX_CAPTURES) {
-      const maxScroll = Math.max(0, documentHeight - windowHeight);
-      const target = Math.min(y, maxScroll);
-      if (positions.length && target === positions[positions.length - 1]) break;
-      positions.push(target);
-      if (target >= maxScroll) break;
-      y += windowHeight;
+    if (jsHeavy) {
+      await warmupPage(tab.id, windowHeight, documentHeight, debuggee);
+      const afterWarmup = await sendToTab(tab.id, { op: "metrics" });
+      documentHeight = Math.max(documentHeight, Math.round(afterWarmup.documentHeight));
     }
+    const positions = buildPositions(documentHeight, windowHeight, 1);
+    let scenes = [];
+    try {
+      scenes = await sendToTab(tab.id, { op: "scenes" });
+    } catch {
+      scenes = [];
+    }
+    const capturePositions = snapPositions(positions, scenes, Math.max(0, documentHeight - windowHeight));
 
     const tiles = [];
     post(session.port, {
       type: "progress",
       phase: "capturing",
       current: 0,
-      total: positions.length,
+      total: capturePositions.length,
     });
 
-    if (debuggee && device) {
-      for (let i = 0; i < positions.length; i++) {
-        assertNotAborted();
-        await sendToTab(tab.id, { op: "scroll", x: 0, y: positions[i] });
-        await sendToTab(tab.id, { op: "wait" });
-        post(session.port, {
-          type: "progress",
-          phase: "capturing",
-          current: i + 1,
-          total: positions.length,
-        });
-      }
-      await sendToTab(tab.id, { op: "scroll", x: 0, y: 0 });
-      await sendToTab(tab.id, { op: "wait" });
-      try {
-        const beyond = await captureDeviceFrame(debuggee, device, { beyond: true });
-        tiles.push({ blob: dataUrlToBlob(beyond), scrollY: 0 });
-        await sendToTab(tab.id, { op: "restore" });
-        const size = pngSize(beyond);
-        await persistAndOpen({
-          mode: "full",
-          tab,
-          device,
-          tiles,
-          meta: {
-            windowWidth: device.width,
-            windowHeight: device.height,
-            documentHeight: Math.round(size.height / device.dpr),
-            dpr: device.dpr,
-          },
-        });
-        return;
-      } catch {
-        /* fall back to scrolling tiles */
-      }
-    }
-
-    for (let i = 0; i < positions.length; i++) {
+    for (let i = 0; i < capturePositions.length; i++) {
       assertNotAborted();
-      await sendToTab(tab.id, { op: "scroll", x: 0, y: positions[i] });
-      await sendToTab(tab.id, { op: "wait" });
-      if (i === 1) {
-        await sendToTab(tab.id, { op: "hideFixed" });
-        await sendToTab(tab.id, { op: "wait" });
-      }
+      await scrollPage(tab.id, capturePositions[i], debuggee);
+      await sendToTab(tab.id, { op: "wait", jsHeavy });
 
-      const shot = await captureWindow(tab.windowId, lastCaptureAt, debuggee, device, positions[i]);
+      const shot = await captureWindow(tab.windowId, lastCaptureAt, debuggee, device, capturePositions[i]);
       lastCaptureAt = shot.at;
       const actual = await sendToTab(tab.id, { op: "metrics" });
+      const layoutY = await layoutScrollY(debuggee);
+      const reported = layoutY ?? Math.round(actual.scrollY);
+      const intended = capturePositions[i];
       tiles.push({
         blob: dataUrlToBlob(shot.dataUrl),
-        scrollY: Math.round(actual.scrollY),
+        scrollY: Math.abs(reported - intended) <= 4 ? reported : intended,
       });
 
+      await sendToTab(tab.id, { op: "hideFixed" });
       documentHeight = Math.max(documentHeight, Math.round(actual.documentHeight));
       await setBadge(`${i + 1}`);
       post(session.port, {
         type: "progress",
         phase: "capturing",
         current: i + 1,
-        total: positions.length,
+        total: capturePositions.length,
       });
 
-      if (i === positions.length - 1) {
-        const grown = Math.round(actual.documentHeight);
+      if (i === capturePositions.length - 1) {
         const bottom = tiles[tiles.length - 1].scrollY + windowHeight;
-        if (grown > bottom + 8 && positions.length < MAX_CAPTURES) {
-          const next = Math.min(positions[positions.length - 1] + windowHeight, Math.max(0, grown - windowHeight));
-          if (next > positions[positions.length - 1] + 1) positions.push(next);
+        if (documentHeight > bottom + 8 && capturePositions.length < MAX_CAPTURES) {
+          const next = Math.min(
+            capturePositions[capturePositions.length - 1] + windowHeight,
+            Math.max(0, documentHeight - windowHeight)
+          );
+          if (next > capturePositions[capturePositions.length - 1] + 1) {
+            capturePositions.push(next);
+          }
         }
       }
     }

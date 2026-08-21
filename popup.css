@@ -114,6 +114,33 @@ h1 {
   font-size: 11px;
 }
 
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.check-row input {
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+
+.check-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 620;
+}
+
+.check-sub {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .actions {
   display: grid;
   gap: 8px;

@@ -1,3 +1,5 @@
+import { DEVICES } from "./devices.js";
+
 const RESTRICTED = /^(chrome|chrome-extension|edge|about|devtools|view-source|brave|opera):/i;
 const STORE_HOSTS = /^(https:\/\/chrome\.google\.com\/webstore|https:\/\/chromewebstore\.google\.com)/i;
 
@@ -11,8 +13,14 @@ const barFill = document.getElementById("bar-fill");
 const cancelBtn = document.getElementById("cancel");
 const shortcuts = document.getElementById("shortcuts");
 const deviceHint = document.getElementById("device-hint");
+const jsHeavy = document.getElementById("js-heavy");
 const deviceBtns = [...document.querySelectorAll(".seg")];
 let deviceId = "";
+
+jsHeavy.checked = localStorage.getItem("ss-js-heavy") === "1";
+jsHeavy.addEventListener("change", () => {
+  localStorage.setItem("ss-js-heavy", jsHeavy.checked ? "1" : "0");
+});
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 shortcuts.textContent = isMac
@@ -39,6 +47,7 @@ function setBusy(next) {
   fullBtn.disabled = blocked;
   visibleBtn.disabled = blocked;
   for (const btn of deviceBtns) btn.disabled = blocked;
+  jsHeavy.disabled = blocked;
   progress.hidden = !next;
 }
 
@@ -63,9 +72,11 @@ function onMessage(msg) {
     progressLabel.textContent =
       msg.phase === "preparing"
         ? "Preparing page…"
-        : msg.phase === "saving"
-          ? "Opening preview…"
-          : "Scrolling and capturing…";
+        : msg.phase === "warming"
+          ? "Waiting for the page to load…"
+          : msg.phase === "saving"
+            ? "Opening preview…"
+            : "Scrolling and capturing…";
     return;
   }
   if (msg.type === "done") {
@@ -91,7 +102,13 @@ function capture(mode) {
   progressLabel.textContent = "Starting…";
   progressCount.textContent = "";
   barFill.style.width = "8%";
-  connect().postMessage({ type: "CAPTURE", mode, tabId, device: deviceId || null });
+  connect().postMessage({
+    type: "CAPTURE",
+    mode,
+    tabId,
+    device: deviceId || null,
+    jsHeavy: jsHeavy.checked,
+  });
 }
 
 for (const btn of deviceBtns) {
@@ -102,15 +119,29 @@ for (const btn of deviceBtns) {
       other.classList.toggle("on", on);
       other.setAttribute("aria-pressed", on ? "true" : "false");
     }
-    deviceHint.hidden = !deviceId;
+    if (!deviceId) {
+      deviceHint.hidden = true;
+      return;
+    }
+    const device = DEVICES[deviceId];
+    deviceHint.hidden = false;
+    deviceHint.textContent = device
+      ? `Emulates ${device.width} × ${device.height}. Chrome will show a debugging banner until the capture finishes.`
+      : "Emulates that screen size. Chrome will show a debugging banner until the capture finishes.";
   });
 }
 
 fullBtn.addEventListener("click", () => capture("full"));
 visibleBtn.addEventListener("click", () => capture("visible"));
 cancelBtn.addEventListener("click", () => {
-  connect().postMessage({ type: "CANCEL" });
-  chrome.runtime.sendMessage({ type: "CANCEL" });
+  try {
+    connect().postMessage({ type: "CANCEL" });
+  } catch {
+    /* port already gone */
+  }
+  chrome.runtime.sendMessage({ type: "CANCEL" }).catch(() => {});
+  setBusy(false);
+  progressLabel.textContent = "Cancelled";
 });
 
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -121,6 +152,7 @@ if (tabId == null || RESTRICTED.test(url) || STORE_HOSTS.test(url)) {
   fullBtn.disabled = true;
   visibleBtn.disabled = true;
   for (const btn of deviceBtns) btn.disabled = true;
+  jsHeavy.disabled = true;
   setWarning("This tab can’t be captured. Open a regular webpage and try again.");
 } else if (url.startsWith("file:")) {
   setWarning("For local files, enable “Allow access to file URLs” on chrome://extensions.");
